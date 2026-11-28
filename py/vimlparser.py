@@ -940,7 +940,7 @@ class VimLParser:
             return FALSE
         name = r.read_vim9_name()
         c = r.peekn(1)
-        if c == "(" or c == "<" and self.is_generic_args():
+        if c == "(" or c == "<" and self.is_generic_args(TRUE):
             # "funcname(" is always a function call.
             r.seek_set(pos)
             self.parse_vim9_expr_cmd()
@@ -1003,12 +1003,16 @@ class VimLParser:
             op = "="
         return op
 
-    # Return TRUE when the generic type arguments of a function call follow:
-    # "<type, ...>(".
-    def is_generic_args(self):
+    # Return TRUE when generic type arguments "<type, ...>" follow.
+    # When a:require_paren is TRUE, "(" must follow ">".
+    def is_generic_args(self, require_paren):
         r = self.reader
         pos = r.tell()
         r.getn(1)
+        r.skip_white()
+        if not iswordc(r.peekn(1)):
+            r.seek_set(pos)
+            return FALSE
         depth = 1
         while depth > 0:
             c = r.peekn(1)
@@ -1016,11 +1020,15 @@ class VimLParser:
                 depth += 1
             elif c == ">":
                 depth -= 1
-            elif not iswordc(c) and c != "," and c != " " and c != "(" and c != ")" and c != ":" and c != ".":
+            elif not iswordc(c) and c != "," and c != " " and c != "(" and c != ")" and c != ":" and c != "." and c != "?":
                 r.seek_set(pos)
                 return FALSE
             r.getn(1)
-        result = r.peekn(1) == "("
+        next = r.peekn(1)
+        if require_paren:
+            result = next == "("
+        else:
+            result = next == "" or iswhite(next) or next == "(" or next == "," or next == ")" or next == "]" or next == "}" or next == "#" or next == "|" or next == "-"
         r.seek_set(pos)
         return result
 
@@ -1794,7 +1802,19 @@ class VimLParser:
         if self.reader.peekn(2) == "<<":
             self.reader.getn(2)
             self.reader.skip_white()
-            m = self.reader.readline()
+            is_trim = FALSE
+            prefix = ""
+            pos = self.reader.tell()
+            if self.reader.read_alpha() == "trim" and (iswhite(self.reader.peek()) or self.reader.peek() == "<EOL>" or self.reader.peek() == "<EOF>"):
+                is_trim = TRUE
+                trim_end = self.reader.tell()
+                self.reader.seek_set(pos)
+                prefix = self.heredoc_prefix()
+                self.reader.seek_set(trim_end)
+                self.reader.skip_white()
+            else:
+                self.reader.seek_set(pos)
+            m = "" if self.isvim9() and self.reader.peek() == "#" else self.reader.read_nonwhite()
             if m == "":
                 m = "."
             self.reader.setpos(self.ea.linepos)
@@ -1806,7 +1826,7 @@ class VimLParser:
                     break
                 line = self.reader.getn(-1)
                 viml_add(lines, line)
-                if line == m:
+                if line == m or is_trim and line == prefix + m:
                     break
                 self.reader.get()
         else:
@@ -3294,14 +3314,20 @@ class ExprTokenizer:
         elif c == "0" and (r.p(1) == "X" or r.p(1) == "x") and isxdigit(r.p(2)):
             s = r.getn(3)
             s += r.read_xdigit()
+            while self.vim9 and r.p(0) == "'" and isxdigit(r.p(1)):
+                s += r.getn(1) + r.read_xdigit()
             return self.token(TOKEN_NUMBER, s, pos)
         elif c == "0" and (r.p(1) == "B" or r.p(1) == "b") and (r.p(2) == "0" or r.p(2) == "1"):
             s = r.getn(3)
             s += r.read_bdigit()
+            while self.vim9 and r.p(0) == "'" and (r.p(1) == "0" or r.p(1) == "1"):
+                s += r.getn(1) + r.read_bdigit()
             return self.token(TOKEN_NUMBER, s, pos)
         elif c == "0" and (r.p(1) == "O" or r.p(1) == "o") and isodigit(r.p(2)):
             s = r.getn(3)
             s += r.read_odigit()
+            while self.vim9 and r.p(0) == "'" and isodigit(r.p(1)):
+                s += r.getn(1) + r.read_odigit()
             return self.token(TOKEN_NUMBER, s, pos)
         elif c == "0" and (r.p(1) == "Z" or r.p(1) == "z") and r.p(2) != ".":
             s = r.getn(2)
@@ -4035,6 +4061,18 @@ class ExprParser:
     #        expr8->s:user_func(expr1, ...)
     #        expr8->{lambda}(expr1, ...)
     #        expr8(expr1, ...)
+    def read_generic_args(self):
+        type_args = self.reader.getn(1)
+        depth = 1
+        while depth > 0:
+            c = self.reader.getn(1)
+            if c == "<":
+                depth += 1
+            elif c == ">":
+                depth -= 1
+            type_args += c
+        return type_args
+
     def parse_expr8(self):
         left = self.parse_expr9()
         while TRUE:
@@ -4044,26 +4082,21 @@ class ExprParser:
             # In Vim9 script no white space or line break is allowed before "[" and
             # "(", a member "." may start a continuation line.
             attached = not iswhite(c) and not (self.vim9 and c == "<EOL>")
-            if self.vim9 and c == "<" and self.parser.is_generic_args():
-                # Vim9 generic function call: Func<type, ...>(args)
+            if self.vim9 and c == "<" and self.parser.is_generic_args(FALSE):
+                # Vim9 generic function call or funcref: Func<type, ...>(args) or Func<type, ...>
                 self.reader.seek_set(pos)
-                type_args = self.reader.getn(1)
-                depth = 1
-                while depth > 0:
-                    c = self.reader.getn(1)
-                    if c == "<":
-                        depth += 1
-                    elif c == ">":
-                        depth -= 1
-                    type_args += c
-                token = self.tokenizer.get()
-                node = Node(NODE_CALL)
-                node.pos = token.pos
-                node.left = left
-                node.type_args = type_args
-                node.rlist = self.parse_rlist()
-                left = node
-                del node
+                type_args = self.read_generic_args()
+                if self.reader.peekn(1) == "(":
+                    token = self.tokenizer.get()
+                    node = Node(NODE_CALL)
+                    node.pos = token.pos
+                    node.left = left
+                    node.type_args = type_args
+                    node.rlist = self.parse_rlist()
+                    left = node
+                    del node
+                else:
+                    left.type_args = type_args
             elif attached and token.type == TOKEN_SQOPEN:
                 npos = token.pos
                 self.tokenizer.depth += 1
@@ -4110,12 +4143,17 @@ class ExprParser:
                 del node
             elif token.type == TOKEN_ARROW:
                 funcname_or_lambda = self.parse_expr9()
+                type_args = ""
+                if self.vim9 and self.reader.peek() == "<" and self.parser.is_generic_args(TRUE):
+                    type_args = self.read_generic_args()
                 token = self.tokenizer.get()
                 if token.type != TOKEN_POPEN:
                     raise VimLParserException(Err("E107: Missing parentheses: lambda", token.pos))
                 right = Node(NODE_CALL)
                 right.pos = token.pos
                 right.left = funcname_or_lambda
+                if type_args != "":
+                    right.type_args = type_args
                 right.rlist = self.parse_rlist()
                 node = Node(NODE_METHOD)
                 node.pos = token.pos
@@ -4331,15 +4369,8 @@ class ExprParser:
                 else:
                     raise VimLParserException(Err(viml_printf("unexpected token: %s", token.value), token.pos))
             return node
-        elif token.type == TOKEN_POPEN and self.vim9:
-            node = self.parse_vim9_paren(token)
         elif token.type == TOKEN_POPEN:
-            self.tokenizer.depth += 1
-            node = self.parse_expr1()
-            token = self.tokenizer.get()
-            self.tokenizer.depth -= 1
-            if token.type != TOKEN_PCLOSE:
-                raise VimLParserException(Err(viml_printf("unexpected token: %s", token.value), token.pos))
+            node = self.parse_vim9_paren(token)
         elif token.type == TOKEN_OPTION:
             node = Node(NODE_OPTION)
             node.pos = token.pos
@@ -4424,7 +4455,7 @@ class ExprParser:
     #   ()  (expr1,)  (expr1, expr1, ...)
     #   (expr1)
     def parse_vim9_paren(self, popen):
-        if self.is_vim9_lambda():
+        if self.vim9 and self.is_vim9_lambda():
             return self.parse_vim9_lambda(popen)
         self.tokenizer.depth += 1
         token = self.tokenizer.peek()
@@ -5322,10 +5353,18 @@ class Compiler:
         self.out(";%s", node.str)
 
     def compile_excmd(self, node):
+        str = viml_escape(node.str, "\\\"")
+        out = ""
+        for i in viml_range(viml_len(str)):
+            c = str[i]
+            if c == "\n":
+                out += "\\n"
+            else:
+                out += c
         if not viml_has_key(node, "block"):
-            self.out("(excmd \"%s\")", viml_escape(node.str, "\\\""))
+            self.out("(excmd \"%s\")", out)
             return
-        self.out("(excmd \"%s\"", viml_escape(node.str, "\\\""))
+        self.out("(excmd \"%s\"", out)
         self.incindent("  ")
         self.compile_body(node.block.body)
         self.out(")")
@@ -5672,7 +5711,10 @@ class Compiler:
         return viml_printf("(slice %s %s %s)", self.compile(node.left), r0, r1)
 
     def compile_dot(self, node):
-        return viml_printf("(dot %s %s)", self.compile(node.left), self.compile(node.right))
+        s = viml_printf("(dot %s %s)", self.compile(node.left), self.compile(node.right))
+        if viml_has_key(node, "type_args"):
+            s += node.type_args
+        return s
 
     def compile_method(self, node):
         return viml_printf("(method %s %s)", self.compile(node.left), self.compile(node.right))
@@ -5714,6 +5756,8 @@ class Compiler:
         return node.value
 
     def compile_identifier(self, node):
+        if viml_has_key(node, "type_args"):
+            return node.value + node.type_args
         return node.value
 
     def compile_curlyname(self, node):

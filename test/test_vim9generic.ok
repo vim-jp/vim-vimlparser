@@ -1,0 +1,10 @@
+(vim9script)
+(def (Id<T> x): T
+  (return x))
+(var = a (method 1 (Id<number>)))
+(var = b (method (list 1 2) (Id<list<number>>)))
+(var = F Id<number>)
+(var = G Id<func(?number): void>)
+(var = H (dot obj Id)<number>)
+(var = list (list Id<number> Id<string>))
+(var = cmp (< a b))

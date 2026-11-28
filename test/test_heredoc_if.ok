@@ -1,0 +1,9 @@
+(excmd "python3 << trim EOF\n  x = 1\nEOF")
+(let = after1 1)
+(if 1
+  (excmd "python3 << trim EOF\n    x = 2\n  EOF")
+  (let = after2 2)
+  (excmd "lua << trim\n    local x = 3\n  .")
+  (let = after3 3))
+(excmd "vim9cmd python3 << trim EOF # comment\n  x = 4\nEOF")
+(let = after4 4)

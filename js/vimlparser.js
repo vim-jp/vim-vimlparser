@@ -1044,7 +1044,7 @@ VimLParser.prototype.parse_vim9_statement = function() {
     }
     var name = r.read_vim9_name();
     var c = r.peekn(1);
-    if (c == "(" || c == "<" && this.is_generic_args()) {
+    if (c == "(" || c == "<" && this.is_generic_args(TRUE)) {
         // "funcname(" is always a function call.
         r.seek_set(pos);
         this.parse_vim9_expr_cmd();
@@ -1123,12 +1123,17 @@ VimLParser.prototype.peek_assign_op = function() {
     return op;
 }
 
-// Return TRUE when the generic type arguments of a function call follow:
-// "<type, ...>(".
-VimLParser.prototype.is_generic_args = function() {
+// Return TRUE when generic type arguments "<type, ...>" follow.
+// When a:require_paren is TRUE, "(" must follow ">".
+VimLParser.prototype.is_generic_args = function(require_paren) {
     var r = this.reader;
     var pos = r.tell();
     r.getn(1);
+    r.skip_white();
+    if (!iswordc(r.peekn(1))) {
+        r.seek_set(pos);
+        return FALSE;
+    }
     var depth = 1;
     while (depth > 0) {
         var c = r.peekn(1);
@@ -1138,13 +1143,19 @@ VimLParser.prototype.is_generic_args = function() {
         else if (c == ">") {
             depth -= 1;
         }
-        else if (!iswordc(c) && c != "," && c != " " && c != "(" && c != ")" && c != ":" && c != ".") {
+        else if (!iswordc(c) && c != "," && c != " " && c != "(" && c != ")" && c != ":" && c != "." && c != "?") {
             r.seek_set(pos);
             return FALSE;
         }
         r.getn(1);
     }
-    var result = r.peekn(1) == "(";
+    var next = r.peekn(1);
+    if (require_paren) {
+        var result = next == "(";
+    }
+    else {
+        var result = next == "" || iswhite(next) || next == "(" || next == "," || next == ")" || next == "]" || next == "}" || next == "#" || next == "|" || next == "-";
+    }
     r.seek_set(pos);
     return result;
 }
@@ -2200,7 +2211,21 @@ VimLParser.prototype.parse_cmd_lua = function() {
     if (this.reader.peekn(2) == "<<") {
         this.reader.getn(2);
         this.reader.skip_white();
-        var m = this.reader.readline();
+        var is_trim = FALSE;
+        var prefix = "";
+        var pos = this.reader.tell();
+        if (this.reader.read_alpha() == "trim" && (iswhite(this.reader.peek()) || this.reader.peek() == "<EOL>" || this.reader.peek() == "<EOF>")) {
+            var is_trim = TRUE;
+            var trim_end = this.reader.tell();
+            this.reader.seek_set(pos);
+            var prefix = this.heredoc_prefix();
+            this.reader.seek_set(trim_end);
+            this.reader.skip_white();
+        }
+        else {
+            this.reader.seek_set(pos);
+        }
+        var m = this.isvim9() && this.reader.peek() == "#" ? "" : this.reader.read_nonwhite();
         if (m == "") {
             var m = ".";
         }
@@ -2214,7 +2239,7 @@ VimLParser.prototype.parse_cmd_lua = function() {
             }
             var line = this.reader.getn(-1);
             viml_add(lines, line);
-            if (line == m) {
+            if (line == m || is_trim && line == prefix + m) {
                 break;
             }
             this.reader.get();
@@ -4051,16 +4076,25 @@ ExprTokenizer.prototype.get2 = function() {
     else if (c == "0" && (r.p(1) == "X" || r.p(1) == "x") && isxdigit(r.p(2))) {
         var s = r.getn(3);
         s += r.read_xdigit();
+        while (this.vim9 && r.p(0) == "'" && isxdigit(r.p(1))) {
+            s += r.getn(1) + r.read_xdigit();
+        }
         return this.token(TOKEN_NUMBER, s, pos);
     }
     else if (c == "0" && (r.p(1) == "B" || r.p(1) == "b") && (r.p(2) == "0" || r.p(2) == "1")) {
         var s = r.getn(3);
         s += r.read_bdigit();
+        while (this.vim9 && r.p(0) == "'" && (r.p(1) == "0" || r.p(1) == "1")) {
+            s += r.getn(1) + r.read_bdigit();
+        }
         return this.token(TOKEN_NUMBER, s, pos);
     }
     else if (c == "0" && (r.p(1) == "O" || r.p(1) == "o") && isodigit(r.p(2))) {
         var s = r.getn(3);
         s += r.read_odigit();
+        while (this.vim9 && r.p(0) == "'" && isodigit(r.p(1))) {
+            s += r.getn(1) + r.read_odigit();
+        }
         return this.token(TOKEN_NUMBER, s, pos);
     }
     else if (c == "0" && (r.p(1) == "Z" || r.p(1) == "z") && r.p(2) != ".") {
@@ -4980,6 +5014,22 @@ ExprParser.prototype.parse_expr7 = function() {
 //        expr8->s:user_func(expr1, ...)
 //        expr8->{lambda}(expr1, ...)
 //        expr8(expr1, ...)
+ExprParser.prototype.read_generic_args = function() {
+    var type_args = this.reader.getn(1);
+    var depth = 1;
+    while (depth > 0) {
+        var c = this.reader.getn(1);
+        if (c == "<") {
+            depth += 1;
+        }
+        else if (c == ">") {
+            depth -= 1;
+        }
+        type_args += c;
+    }
+    return type_args;
+}
+
 ExprParser.prototype.parse_expr8 = function() {
     var left = this.parse_expr9();
     while (TRUE) {
@@ -4989,29 +5039,23 @@ ExprParser.prototype.parse_expr8 = function() {
         // In Vim9 script no white space or line break is allowed before "[" and
         // "(", a member "." may start a continuation line.
         var attached = !iswhite(c) && !(this.vim9 && c == "<EOL>");
-        if (this.vim9 && c == "<" && this.parser.is_generic_args()) {
-            // Vim9 generic function call: Func<type, ...>(args)
+        if (this.vim9 && c == "<" && this.parser.is_generic_args(FALSE)) {
+            // Vim9 generic function call or funcref: Func<type, ...>(args) or Func<type, ...>
             this.reader.seek_set(pos);
-            var type_args = this.reader.getn(1);
-            var depth = 1;
-            while (depth > 0) {
-                var c = this.reader.getn(1);
-                if (c == "<") {
-                    depth += 1;
-                }
-                else if (c == ">") {
-                    depth -= 1;
-                }
-                type_args += c;
+            var type_args = this.read_generic_args();
+            if (this.reader.peekn(1) == "(") {
+                var token = this.tokenizer.get();
+                var node = Node(NODE_CALL);
+                node.pos = token.pos;
+                node.left = left;
+                node.type_args = type_args;
+                node.rlist = this.parse_rlist();
+                var left = node;
+                delete node;
             }
-            var token = this.tokenizer.get();
-            var node = Node(NODE_CALL);
-            node.pos = token.pos;
-            node.left = left;
-            node.type_args = type_args;
-            node.rlist = this.parse_rlist();
-            var left = node;
-            delete node;
+            else {
+                left.type_args = type_args;
+            }
         }
         else if (attached && token.type == TOKEN_SQOPEN) {
             var npos = token.pos;
@@ -5069,6 +5113,10 @@ ExprParser.prototype.parse_expr8 = function() {
         }
         else if (token.type == TOKEN_ARROW) {
             var funcname_or_lambda = this.parse_expr9();
+            var type_args = "";
+            if (this.vim9 && this.reader.peek() == "<" && this.parser.is_generic_args(TRUE)) {
+                var type_args = this.read_generic_args();
+            }
             var token = this.tokenizer.get();
             if (token.type != TOKEN_POPEN) {
                 throw Err("E107: Missing parentheses: lambda", token.pos);
@@ -5076,6 +5124,9 @@ ExprParser.prototype.parse_expr8 = function() {
             var right = Node(NODE_CALL);
             right.pos = token.pos;
             right.left = funcname_or_lambda;
+            if (type_args != "") {
+                right.type_args = type_args;
+            }
             right.rlist = this.parse_rlist();
             var node = Node(NODE_METHOD);
             node.pos = token.pos;
@@ -5348,17 +5399,8 @@ ExprParser.prototype.parse_expr9 = function() {
         }
         return node;
     }
-    else if (token.type == TOKEN_POPEN && this.vim9) {
-        var node = this.parse_vim9_paren(token);
-    }
     else if (token.type == TOKEN_POPEN) {
-        this.tokenizer.depth += 1;
-        var node = this.parse_expr1();
-        var token = this.tokenizer.get();
-        this.tokenizer.depth -= 1;
-        if (token.type != TOKEN_PCLOSE) {
-            throw Err(viml_printf("unexpected token: %s", token.value), token.pos);
-        }
+        var node = this.parse_vim9_paren(token);
     }
     else if (token.type == TOKEN_OPTION) {
         var node = Node(NODE_OPTION);
@@ -5466,7 +5508,7 @@ ExprParser.prototype.parse_interpolation = function(token) {
 //   ()  (expr1,)  (expr1, expr1, ...)
 //   (expr1)
 ExprParser.prototype.parse_vim9_paren = function(popen) {
-    if (this.is_vim9_lambda()) {
+    if (this.vim9 && this.is_vim9_lambda()) {
         return this.parse_vim9_lambda(popen);
     }
     this.tokenizer.depth += 1;
@@ -6648,11 +6690,24 @@ Compiler.prototype.compile_comment = function(node) {
 }
 
 Compiler.prototype.compile_excmd = function(node) {
+    var str = viml_escape(node.str, "\\\"");
+    var out = "";
+    var __c20 = viml_range(viml_len(str));
+    for (var __i20 = 0; __i20 < __c20.length; ++__i20) {
+        var i = __c20[__i20];
+        var c = str[i];
+        if (c == "\n") {
+            out += "\\n";
+        }
+        else {
+            out += c;
+        }
+    }
     if (!viml_has_key(node, "block")) {
-        this.out("(excmd \"%s\")", viml_escape(node.str, "\\\""));
+        this.out("(excmd \"%s\")", out);
         return;
     }
-    this.out("(excmd \"%s\"", viml_escape(node.str, "\\\""));
+    this.out("(excmd \"%s\"", out);
     this.incindent("  ");
     this.compile_body(node.block.body);
     this.out(")");
@@ -6669,9 +6724,9 @@ Compiler.prototype.compile_function = function(node) {
             viml_remove(rlist, -1);
             var remaining = TRUE;
         }
-        var __c20 = viml_range(viml_len(rlist));
-        for (var __i20 = 0; __i20 < __c20.length; ++__i20) {
-            var i = __c20[__i20];
+        var __c21 = viml_range(viml_len(rlist));
+        for (var __i21 = 0; __i21 < __c21.length; ++__i21) {
+            var i = __c21[__i21];
             if (i < viml_len(rlist) - viml_len(default_args)) {
                 left += viml_printf(" %s", rlist[i]);
             }
@@ -6790,9 +6845,9 @@ Compiler.prototype.compile_if = function(node) {
     this.incindent("  ");
     this.compile_body(node.body);
     this.decindent();
-    var __c21 = node.elseif;
-    for (var __i21 = 0; __i21 < __c21.length; ++__i21) {
-        var enode = __c21[__i21];
+    var __c22 = node.elseif;
+    for (var __i22 = 0; __i22 < __c22.length; ++__i22) {
+        var enode = __c22[__i22];
         this.out(" elseif %s", this.compile(enode.cond));
         this.incindent("  ");
         this.compile_body(enode.body);
@@ -6849,9 +6904,9 @@ Compiler.prototype.compile_try = function(node) {
     this.out("(try");
     this.incindent("  ");
     this.compile_body(node.body);
-    var __c22 = node.catch;
-    for (var __i22 = 0; __i22 < __c22.length; ++__i22) {
-        var cnode = __c22[__i22];
+    var __c23 = node.catch;
+    for (var __i23 = 0; __i23 < __c23.length; ++__i23) {
+        var cnode = __c23[__i23];
         if (cnode.pattern !== NIL) {
             this.decindent();
             this.out(" catch /%s/", cnode.pattern);
@@ -7109,7 +7164,11 @@ Compiler.prototype.compile_slice = function(node) {
 }
 
 Compiler.prototype.compile_dot = function(node) {
-    return viml_printf("(dot %s %s)", this.compile(node.left), this.compile(node.right));
+    var s = viml_printf("(dot %s %s)", this.compile(node.left), this.compile(node.right));
+    if (viml_has_key(node, "type_args")) {
+        s += node.type_args;
+    }
+    return s;
 }
 
 Compiler.prototype.compile_method = function(node) {
@@ -7167,6 +7226,9 @@ Compiler.prototype.compile_option = function(node) {
 }
 
 Compiler.prototype.compile_identifier = function(node) {
+    if (viml_has_key(node, "type_args")) {
+        return node.value + node.type_args;
+    }
     return node.value;
 }
 
@@ -7193,9 +7255,9 @@ Compiler.prototype.compile_curlynameexpr = function(node) {
 Compiler.prototype.escape_string = function(str) {
     var m = {"\n":"\\n", "\t":"\\t", "\r":"\\r"};
     var out = "\"";
-    var __c23 = viml_range(viml_len(str));
-    for (var __i23 = 0; __i23 < __c23.length; ++__i23) {
-        var i = __c23[__i23];
+    var __c24 = viml_range(viml_len(str));
+    for (var __i24 = 0; __i24 < __c24.length; ++__i24) {
+        var i = __c24[__i24];
         var c = str[i];
         if (viml_has_key(m, c)) {
             out += m[c];
@@ -7217,13 +7279,13 @@ Compiler.prototype.compile_lambda = function(node) {
     var compiler = new Compiler();
     compiler.compile_body(node.body);
     var body = [];
-    var __c24 = compiler.lines;
-    for (var __i24 = 0; __i24 < __c24.length; ++__i24) {
-        var line = __c24[__i24];
+    var __c25 = compiler.lines;
+    for (var __i25 = 0; __i25 < __c25.length; ++__i25) {
+        var line = __c25[__i25];
         var text = "";
-        var __c25 = viml_split(line, "\\zs");
-        for (var __i25 = 0; __i25 < __c25.length; ++__i25) {
-            var c = __c25[__i25];
+        var __c26 = viml_split(line, "\\zs");
+        for (var __i26 = 0; __i26 < __c26.length; ++__i26) {
+            var c = __c26[__i26];
             if (text != "" || c != " ") {
                 text += c;
             }
@@ -7298,9 +7360,9 @@ Compiler.prototype.compile_def = function(node) {
             viml_remove(rlist, -1);
             var remaining = TRUE;
         }
-        var __c26 = viml_range(viml_len(rlist));
-        for (var __i26 = 0; __i26 < __c26.length; ++__i26) {
-            var i = __c26[__i26];
+        var __c27 = viml_range(viml_len(rlist));
+        for (var __i27 = 0; __i27 < __c27.length; ++__i27) {
+            var i = __c27[__i27];
             if (i < viml_len(rlist) - viml_len(default_args)) {
                 left += viml_printf(" %s", rlist[i]);
             }
@@ -7407,9 +7469,9 @@ Compiler.prototype.compile_enum = function(node) {
     }
     this.out("(enum %s", s);
     this.incindent("  ");
-    var __c27 = node.enumvalues;
-    for (var __i27 = 0; __i27 < __c27.length; ++__i27) {
-        var value = __c27[__i27];
+    var __c28 = node.enumvalues;
+    for (var __i28 = 0; __i28 < __c28.length; ++__i28) {
+        var value = __c28[__i28];
         var rlist = value.rlist.map((function(vval) { return this.compile(vval); }).bind(this));
         if (viml_empty(rlist)) {
             this.out("(%s)", value.value);
@@ -8118,9 +8180,9 @@ RegexpParser.prototype.get_token_sq_char_class = function() {
         var r = this.reader.read_alpha();
         if (this.reader.p(0) == ":" && this.reader.p(1) == "]") {
             this.reader.seek_cur(2);
-            var __c28 = class_names;
-            for (var __i28 = 0; __i28 < __c28.length; ++__i28) {
-                var name = __c28[__i28];
+            var __c29 = class_names;
+            for (var __i29 = 0; __i29 < __c29.length; ++__i29) {
+                var name = __c29[__i29];
                 if (r == name) {
                     return "[:" + name + ":]";
                 }
@@ -8253,9 +8315,9 @@ RegexpParser.prototype.getoctchrs = function() {
 
 RegexpParser.prototype.gethexchrs = function(n) {
     var r = "";
-    var __c29 = viml_range(n);
-    for (var __i29 = 0; __i29 < __c29.length; ++__i29) {
-        var i = __c29[__i29];
+    var __c30 = viml_range(n);
+    for (var __i30 = 0; __i30 < __c30.length; ++__i30) {
+        var i = __c30[__i30];
         var c = this.reader.peek();
         if (!isxdigit(c)) {
             break;
