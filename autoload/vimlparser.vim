@@ -1867,7 +1867,7 @@ function! s:VimLParser.parse_cmd_lua() abort
     else
       call self.reader.seek_set(pos)
     endif
-    let m = (self.isvim9() && self.reader.peek() ==# '#') ? '' : self.reader.read_nonwhite()
+    let m = self.reader.peek() ==# (self.isvim9() ? '#' : '"') ? '' : self.reader.read_nonwhite()
     if m ==# ''
       let m = '.'
     endif
@@ -5647,13 +5647,8 @@ function! s:ExprParser.parse_expr7() abort
   endif
 endfunction
 
-" expr8: expr8[expr1]
-"        expr8[expr1 : expr1]
-"        expr8.name
-"        expr8->name(expr1, ...)
-"        expr8->s:user_func(expr1, ...)
-"        expr8->{lambda}(expr1, ...)
-"        expr8(expr1, ...)
+" Read Vim9 generic type arguments "<type, ...>", including nested "<>".
+" The caller has checked them with is_generic_args().
 function! s:ExprParser.read_generic_args() abort
   let type_args = self.reader.getn(1)
   let depth = 1
@@ -5669,6 +5664,17 @@ function! s:ExprParser.read_generic_args() abort
   return type_args
 endfunction
 
+" expr8: expr8[expr1]
+"        expr8[expr1 : expr1]
+"        expr8.name
+"        expr8->name(expr1, ...)
+"        expr8->s:user_func(expr1, ...)
+"        expr8->{lambda}(expr1, ...)
+"        expr8(expr1, ...)
+" Vim9 only:
+"        expr8<type, ...>(expr1, ...)
+"        expr8<type, ...>
+"        expr8->name<type, ...>(expr1, ...)
 function! s:ExprParser.parse_expr8() abort
   let left = self.parse_expr9()
   while s:TRUE
@@ -6095,9 +6101,10 @@ function! s:ExprParser.parse_interpolation(token) abort
   return node
 endfunction
 
-" Vim9 lambda, tuple or expression in parentheses, after the "(":
-"   (args) => expr1
-"   (args): type => {
+" Lambda, tuple or expression in parentheses, after the "(".  Used for
+" legacy and Vim9 script; lambdas are only recognized in Vim9 script:
+"   (args) => expr1        Vim9 only
+"   (args): type => {      Vim9 only
 "   ()  (expr1,)  (expr1, expr1, ...)
 "   (expr1)
 function! s:ExprParser.parse_vim9_paren(popen) abort

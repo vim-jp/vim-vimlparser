@@ -16,3 +16,11 @@ vim9cmd python3 << trim EOF # comment
   x = 4
 EOF
 let after4 = 4
+lua << " comment
+  local x = 5
+.
+let after5 = 5
+lua << EOF " comment
+  local x = 6
+EOF
+let after6 = 6

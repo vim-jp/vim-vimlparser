@@ -1814,7 +1814,7 @@ class VimLParser:
                 self.reader.skip_white()
             else:
                 self.reader.seek_set(pos)
-            m = "" if self.isvim9() and self.reader.peek() == "#" else self.reader.read_nonwhite()
+            m = "" if self.reader.peek() == ("#" if self.isvim9() else "\"") else self.reader.read_nonwhite()
             if m == "":
                 m = "."
             self.reader.setpos(self.ea.linepos)
@@ -4054,13 +4054,8 @@ class ExprParser:
             node = self.parse_expr8()
             return node
 
-    # expr8: expr8[expr1]
-    #        expr8[expr1 : expr1]
-    #        expr8.name
-    #        expr8->name(expr1, ...)
-    #        expr8->s:user_func(expr1, ...)
-    #        expr8->{lambda}(expr1, ...)
-    #        expr8(expr1, ...)
+    # Read Vim9 generic type arguments "<type, ...>", including nested "<>".
+    # The caller has checked them with is_generic_args().
     def read_generic_args(self):
         type_args = self.reader.getn(1)
         depth = 1
@@ -4073,6 +4068,17 @@ class ExprParser:
             type_args += c
         return type_args
 
+    # expr8: expr8[expr1]
+    #        expr8[expr1 : expr1]
+    #        expr8.name
+    #        expr8->name(expr1, ...)
+    #        expr8->s:user_func(expr1, ...)
+    #        expr8->{lambda}(expr1, ...)
+    #        expr8(expr1, ...)
+    # Vim9 only:
+    #        expr8<type, ...>(expr1, ...)
+    #        expr8<type, ...>
+    #        expr8->name<type, ...>(expr1, ...)
     def parse_expr8(self):
         left = self.parse_expr9()
         while TRUE:
@@ -4449,9 +4455,10 @@ class ExprParser:
             viml_add(node.value, part)
         return node
 
-    # Vim9 lambda, tuple or expression in parentheses, after the "(":
-    #   (args) => expr1
-    #   (args): type => {
+    # Lambda, tuple or expression in parentheses, after the "(".  Used for
+    # legacy and Vim9 script; lambdas are only recognized in Vim9 script:
+    #   (args) => expr1        Vim9 only
+    #   (args): type => {      Vim9 only
     #   ()  (expr1,)  (expr1, expr1, ...)
     #   (expr1)
     def parse_vim9_paren(self, popen):

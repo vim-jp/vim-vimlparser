@@ -7,3 +7,7 @@
   (let = after3 3))
 (excmd "vim9cmd python3 << trim EOF # comment\n  x = 4\nEOF")
 (let = after4 4)
+(excmd "lua << \" comment\n  local x = 5\n.")
+(let = after5 5)
+(excmd "lua << EOF \" comment\n  local x = 6\nEOF")
+(let = after6 6)

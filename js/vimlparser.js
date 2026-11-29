@@ -2225,7 +2225,7 @@ VimLParser.prototype.parse_cmd_lua = function() {
         else {
             this.reader.seek_set(pos);
         }
-        var m = this.isvim9() && this.reader.peek() == "#" ? "" : this.reader.read_nonwhite();
+        var m = this.reader.peek() == (this.isvim9() ? "#" : "\"") ? "" : this.reader.read_nonwhite();
         if (m == "") {
             var m = ".";
         }
@@ -5007,13 +5007,8 @@ ExprParser.prototype.parse_expr7 = function() {
     }
 }
 
-// expr8: expr8[expr1]
-//        expr8[expr1 : expr1]
-//        expr8.name
-//        expr8->name(expr1, ...)
-//        expr8->s:user_func(expr1, ...)
-//        expr8->{lambda}(expr1, ...)
-//        expr8(expr1, ...)
+// Read Vim9 generic type arguments "<type, ...>", including nested "<>".
+// The caller has checked them with is_generic_args().
 ExprParser.prototype.read_generic_args = function() {
     var type_args = this.reader.getn(1);
     var depth = 1;
@@ -5030,6 +5025,17 @@ ExprParser.prototype.read_generic_args = function() {
     return type_args;
 }
 
+// expr8: expr8[expr1]
+//        expr8[expr1 : expr1]
+//        expr8.name
+//        expr8->name(expr1, ...)
+//        expr8->s:user_func(expr1, ...)
+//        expr8->{lambda}(expr1, ...)
+//        expr8(expr1, ...)
+// Vim9 only:
+//        expr8<type, ...>(expr1, ...)
+//        expr8<type, ...>
+//        expr8->name<type, ...>(expr1, ...)
 ExprParser.prototype.parse_expr8 = function() {
     var left = this.parse_expr9();
     while (TRUE) {
@@ -5502,9 +5508,10 @@ ExprParser.prototype.parse_interpolation = function(token) {
     return node;
 }
 
-// Vim9 lambda, tuple or expression in parentheses, after the "(":
-//   (args) => expr1
-//   (args): type => {
+// Lambda, tuple or expression in parentheses, after the "(".  Used for
+// legacy and Vim9 script; lambdas are only recognized in Vim9 script:
+//   (args) => expr1        Vim9 only
+//   (args): type => {      Vim9 only
 //   ()  (expr1,)  (expr1, expr1, ...)
 //   (expr1)
 ExprParser.prototype.parse_vim9_paren = function(popen) {
