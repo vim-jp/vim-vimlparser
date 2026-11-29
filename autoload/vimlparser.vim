@@ -842,7 +842,7 @@ function! s:VimLParser.parse_vim9_statement() abort
   endif
   let name = r.read_vim9_name()
   let c = r.peekn(1)
-  if c ==# '(' || (c ==# '<' && self.is_generic_args())
+  if c ==# '(' || (c ==# '<' && self.is_generic_args(s:TRUE))
     " "funcname(" is always a function call.
     call r.seek_set(pos)
     call self.parse_vim9_expr_cmd()
@@ -915,12 +915,17 @@ function! s:VimLParser.peek_assign_op() abort
   return op
 endfunction
 
-" Return TRUE when the generic type arguments of a function call follow:
-" "<type, ...>(".
-function! s:VimLParser.is_generic_args() abort
+" Return TRUE when generic type arguments "<type, ...>" follow.
+" When a:require_paren is TRUE, "(" must follow ">".
+function! s:VimLParser.is_generic_args(require_paren) abort
   let r = self.reader
   let pos = r.tell()
   call r.getn(1)
+  call r.skip_white()
+  if !s:iswordc(r.peekn(1))
+    call r.seek_set(pos)
+    return s:FALSE
+  endif
   let depth = 1
   while depth > 0
     let c = r.peekn(1)
@@ -928,13 +933,18 @@ function! s:VimLParser.is_generic_args() abort
       let depth += 1
     elseif c ==# '>'
       let depth -= 1
-    elseif !s:iswordc(c) && c !=# ',' && c !=# ' ' && c !=# '(' && c !=# ')' && c !=# ':' && c !=# '.'
+    elseif !s:iswordc(c) && c !=# ',' && c !=# ' ' && c !=# '(' && c !=# ')' && c !=# ':' && c !=# '.' && c !=# '?'
       call r.seek_set(pos)
       return s:FALSE
     endif
     call r.getn(1)
   endwhile
-  let result = r.peekn(1) ==# '('
+  let next = r.peekn(1)
+  if a:require_paren
+    let result = next ==# '('
+  else
+    let result = next ==# '' || s:iswhite(next) || next ==# '(' || next ==# ',' || next ==# ')' || next ==# ']' || next ==# '}' || next ==# '#' || next ==# '|' || next ==# '-'
+  endif
   call r.seek_set(pos)
   return result
 endfunction
@@ -1844,7 +1854,20 @@ function! s:VimLParser.parse_cmd_lua() abort
   if self.reader.peekn(2) ==# '<<'
     call self.reader.getn(2)
     call self.reader.skip_white()
-    let m = self.reader.readline()
+    let is_trim = s:FALSE
+    let prefix = ''
+    let pos = self.reader.tell()
+    if self.reader.read_alpha() ==# 'trim' && (s:iswhite(self.reader.peek()) || self.reader.peek() ==# '<EOL>' || self.reader.peek() ==# '<EOF>')
+      let is_trim = s:TRUE
+      let trim_end = self.reader.tell()
+      call self.reader.seek_set(pos)
+      let prefix = self.heredoc_prefix()
+      call self.reader.seek_set(trim_end)
+      call self.reader.skip_white()
+    else
+      call self.reader.seek_set(pos)
+    endif
+    let m = self.reader.peek() ==# (self.isvim9() ? '#' : '"') ? '' : self.reader.read_nonwhite()
     if m ==# ''
       let m = '.'
     endif
@@ -1858,7 +1881,7 @@ function! s:VimLParser.parse_cmd_lua() abort
       endif
       let line = self.reader.getn(-1)
       call add(lines, line)
-      if line ==# m
+      if line ==# m || is_trim && line ==# prefix . m
         break
       endif
       call self.reader.get()
@@ -3904,9 +3927,9 @@ let s:VimLParser.builtin_commands = [
       \ {'name': 'py3do', 'minlen': 4, 'flags': 'RANGE|DFLALL|EXTRA|NEEDARG|CMDWIN|LOCK_OK|RESTRICT', 'parser': 'parse_cmd_common'},
       \ {'name': 'python3', 'minlen': 7, 'flags': 'RANGE|EXTRA|NEEDARG|CMDWIN|LOCK_OK|RESTRICT', 'parser': 'parse_cmd_python3'},
       \ {'name': 'py3file', 'minlen': 4, 'flags': 'RANGE|FILE1|NEEDARG|CMDWIN|LOCK_OK|RESTRICT', 'parser': 'parse_cmd_common'},
-      \ {'name': 'pyx', 'minlen': 3, 'flags': 'RANGE|EXTRA|NEEDARG|CMDWIN|LOCK_OK|RESTRICT', 'parser': 'parse_cmd_common'},
+      \ {'name': 'pyx', 'minlen': 3, 'flags': 'RANGE|EXTRA|NEEDARG|CMDWIN|LOCK_OK|RESTRICT', 'parser': 'parse_cmd_lua'},
       \ {'name': 'pyxdo', 'minlen': 4, 'flags': 'RANGE|DFLALL|EXTRA|NEEDARG|CMDWIN|LOCK_OK|RESTRICT', 'parser': 'parse_cmd_common'},
-      \ {'name': 'pythonx', 'minlen': 7, 'flags': 'RANGE|EXTRA|NEEDARG|CMDWIN|LOCK_OK|RESTRICT', 'parser': 'parse_cmd_common'},
+      \ {'name': 'pythonx', 'minlen': 7, 'flags': 'RANGE|EXTRA|NEEDARG|CMDWIN|LOCK_OK|RESTRICT', 'parser': 'parse_cmd_lua'},
       \ {'name': 'pyxfile', 'minlen': 4, 'flags': 'RANGE|FILE1|NEEDARG|CMDWIN|LOCK_OK|RESTRICT', 'parser': 'parse_cmd_common'},
       \ {'name': 'quit', 'minlen': 1, 'flags': 'BANG|RANGE|COUNT|TRLBAR|CMDWIN|LOCK_OK', 'parser': 'parse_cmd_common'},
       \ {'name': 'quitall', 'minlen': 5, 'flags': 'BANG|TRLBAR', 'parser': 'parse_cmd_common'},
@@ -4818,14 +4841,23 @@ function! s:ExprTokenizer.get2() abort
   elseif c ==# '0' && (r.p(1) ==# 'X' || r.p(1) ==# 'x') && s:isxdigit(r.p(2))
     let s = r.getn(3)
     let s .= r.read_xdigit()
+    while self.vim9 && r.p(0) ==# "'" && s:isxdigit(r.p(1))
+      let s .= r.getn(1) . r.read_xdigit()
+    endwhile
     return self.token(s:TOKEN_NUMBER, s, pos)
   elseif c ==# '0' && (r.p(1) ==# 'B' || r.p(1) ==# 'b') && (r.p(2) ==# '0' || r.p(2) ==# '1')
     let s = r.getn(3)
     let s .= r.read_bdigit()
+    while self.vim9 && r.p(0) ==# "'" && (r.p(1) ==# '0' || r.p(1) ==# '1')
+      let s .= r.getn(1) . r.read_bdigit()
+    endwhile
     return self.token(s:TOKEN_NUMBER, s, pos)
   elseif c ==# '0' && (r.p(1) ==# 'O' || r.p(1) ==# 'o') && s:isodigit(r.p(2))
     let s = r.getn(3)
     let s .= r.read_odigit()
+    while self.vim9 && r.p(0) ==# "'" && s:isodigit(r.p(1))
+      let s .= r.getn(1) . r.read_odigit()
+    endwhile
     return self.token(s:TOKEN_NUMBER, s, pos)
   elseif c ==# '0' && (r.p(1) ==# 'Z' || r.p(1) ==# 'z') && r.p(2) !=# '.'
     let s = r.getn(2)
@@ -5615,6 +5647,23 @@ function! s:ExprParser.parse_expr7() abort
   endif
 endfunction
 
+" Read Vim9 generic type arguments "<type, ...>", including nested "<>".
+" The caller has checked them with is_generic_args().
+function! s:ExprParser.read_generic_args() abort
+  let type_args = self.reader.getn(1)
+  let depth = 1
+  while depth > 0
+    let c = self.reader.getn(1)
+    if c ==# '<'
+      let depth += 1
+    elseif c ==# '>'
+      let depth -= 1
+    endif
+    let type_args .= c
+  endwhile
+  return type_args
+endfunction
+
 " expr8: expr8[expr1]
 "        expr8[expr1 : expr1]
 "        expr8.name
@@ -5622,6 +5671,10 @@ endfunction
 "        expr8->s:user_func(expr1, ...)
 "        expr8->{lambda}(expr1, ...)
 "        expr8(expr1, ...)
+" Vim9 only:
+"        expr8<type, ...>(expr1, ...)
+"        expr8<type, ...>
+"        expr8->name<type, ...>(expr1, ...)
 function! s:ExprParser.parse_expr8() abort
   let left = self.parse_expr9()
   while s:TRUE
@@ -5631,28 +5684,22 @@ function! s:ExprParser.parse_expr8() abort
     " In Vim9 script no white space or line break is allowed before "[" and
     " "(", a member "." may start a continuation line.
     let attached = !s:iswhite(c) && !(self.vim9 && c ==# '<EOL>')
-    if self.vim9 && c ==# '<' && self.parser.is_generic_args()
-      " Vim9 generic function call: Func<type, ...>(args)
+    if self.vim9 && c ==# '<' && self.parser.is_generic_args(s:FALSE)
+      " Vim9 generic function call or funcref: Func<type, ...>(args) or Func<type, ...>
       call self.reader.seek_set(pos)
-      let type_args = self.reader.getn(1)
-      let depth = 1
-      while depth > 0
-        let c = self.reader.getn(1)
-        if c ==# '<'
-          let depth += 1
-        elseif c ==# '>'
-          let depth -= 1
-        endif
-        let type_args .= c
-      endwhile
-      let token = self.tokenizer.get()
-      let node = s:Node(s:NODE_CALL)
-      let node.pos = token.pos
-      let node.left = left
-      let node.type_args = type_args
-      let node.rlist = self.parse_rlist()
-      let left = node
-      unlet node
+      let type_args = self.read_generic_args()
+      if self.reader.peekn(1) ==# '('
+        let token = self.tokenizer.get()
+        let node = s:Node(s:NODE_CALL)
+        let node.pos = token.pos
+        let node.left = left
+        let node.type_args = type_args
+        let node.rlist = self.parse_rlist()
+        let left = node
+        unlet node
+      else
+        let left.type_args = type_args
+      endif
     elseif attached && token.type ==# s:TOKEN_SQOPEN
       let npos = token.pos
       let self.tokenizer.depth += 1
@@ -5706,6 +5753,10 @@ function! s:ExprParser.parse_expr8() abort
       unlet node
     elseif token.type ==# s:TOKEN_ARROW
       let funcname_or_lambda = self.parse_expr9()
+      let type_args = ''
+      if self.vim9 && self.reader.peek() ==# '<' && self.parser.is_generic_args(s:TRUE)
+        let type_args = self.read_generic_args()
+      endif
       let token = self.tokenizer.get()
       if token.type !=# s:TOKEN_POPEN
         throw s:Err('E107: Missing parentheses: lambda', token.pos)
@@ -5713,6 +5764,9 @@ function! s:ExprParser.parse_expr8() abort
       let right = s:Node(s:NODE_CALL)
       let right.pos = token.pos
       let right.left = funcname_or_lambda
+      if type_args !=# ''
+        let right.type_args = type_args
+      endif
       let right.rlist = self.parse_rlist()
       let node = s:Node(s:NODE_METHOD)
       let node.pos = token.pos
@@ -5959,16 +6013,8 @@ function! s:ExprParser.parse_expr9() abort
       endif
     endwhile
     return node
-  elseif token.type ==# s:TOKEN_POPEN && self.vim9
-    let node = self.parse_vim9_paren(token)
   elseif token.type ==# s:TOKEN_POPEN
-    let self.tokenizer.depth += 1
-    let node = self.parse_expr1()
-    let token = self.tokenizer.get()
-    let self.tokenizer.depth -= 1
-    if token.type !=# s:TOKEN_PCLOSE
-      throw s:Err(printf('unexpected token: %s', token.value), token.pos)
-    endif
+    let node = self.parse_vim9_paren(token)
   elseif token.type ==# s:TOKEN_OPTION
     let node = s:Node(s:NODE_OPTION)
     let node.pos = token.pos
@@ -6055,13 +6101,14 @@ function! s:ExprParser.parse_interpolation(token) abort
   return node
 endfunction
 
-" Vim9 lambda, tuple or expression in parentheses, after the "(":
-"   (args) => expr1
-"   (args): type => {
+" Lambda, tuple or expression in parentheses, after the "(".  Used for
+" legacy and Vim9 script; lambdas are only recognized in Vim9 script:
+"   (args) => expr1        Vim9 only
+"   (args): type => {      Vim9 only
 "   ()  (expr1,)  (expr1, expr1, ...)
 "   (expr1)
 function! s:ExprParser.parse_vim9_paren(popen) abort
-  if self.is_vim9_lambda()
+  if self.vim9 && self.is_vim9_lambda()
     return self.parse_vim9_lambda(a:popen)
   endif
   let self.tokenizer.depth += 1
@@ -7106,11 +7153,21 @@ function! s:Compiler.compile_comment(node) abort
 endfunction
 
 function! s:Compiler.compile_excmd(node) abort
+  let str = escape(a:node.str, '\"')
+  let out = ''
+  for i in range(len(str))
+    let c = str[i]
+    if c ==# "\n"
+      let out .= '\n'
+    else
+      let out .= c
+    endif
+  endfor
   if !has_key(a:node, 'block')
-    call self.out('(excmd "%s")', escape(a:node.str, '\"'))
+    call self.out('(excmd "%s")', out)
     return
   endif
-  call self.out('(excmd "%s"', escape(a:node.str, '\"'))
+  call self.out('(excmd "%s"', out)
   call self.incindent('  ')
   call self.compile_body(a:node.block.body)
   call self.out(')')
@@ -7552,7 +7609,11 @@ function! s:Compiler.compile_slice(node) abort
 endfunction
 
 function! s:Compiler.compile_dot(node) abort
-  return printf('(dot %s %s)', self.compile(a:node.left), self.compile(a:node.right))
+  let s = printf('(dot %s %s)', self.compile(a:node.left), self.compile(a:node.right))
+  if has_key(a:node, 'type_args')
+    let s .= a:node.type_args
+  endif
+  return s
 endfunction
 
 function! s:Compiler.compile_method(node) abort
@@ -7607,6 +7668,9 @@ function! s:Compiler.compile_option(node) abort
 endfunction
 
 function! s:Compiler.compile_identifier(node) abort
+  if has_key(a:node, 'type_args')
+    return a:node.value . a:node.type_args
+  endif
   return a:node.value
 endfunction
 
