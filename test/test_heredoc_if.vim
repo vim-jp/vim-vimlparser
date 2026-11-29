@@ -24,3 +24,11 @@ lua << EOF " comment
   local x = 6
 EOF
 let after6 = 6
+pythonx << trim EOF
+  import os
+EOF
+let after7 = 7
+pyx << EOF
+import os
+EOF
+let after8 = 8

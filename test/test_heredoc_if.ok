@@ -11,3 +11,7 @@
 (let = after5 5)
 (excmd "lua << EOF \" comment\n  local x = 6\nEOF")
 (let = after6 6)
+(excmd "pythonx << trim EOF\n  import os\nEOF")
+(let = after7 7)
+(excmd "pyx << EOF\nimport os\nEOF")
+(let = after8 8)
